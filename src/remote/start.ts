@@ -291,17 +291,9 @@ export async function startRemoteServer(ctx) {
               signal: AbortSignal.timeout(10000)
             });
             if (refreshResp.ok) {
-              const data = await refreshResp.json();
-              const newToken = data.access_token || data.api_key;
+              // Only legacy Google/GitHub connectors have a refresh token: switch them to a key.
+              const newToken = await keyFromRefresh(token, await refreshResp.json());
               if (newToken) {
-                if (data.refresh_token) {
-                  refreshTokenStore[newToken] = { token: data.refresh_token, createdAt: Date.now() };
-                  // Persist alongside the in-memory write so a restart can't lose it.
-                  await saveRefreshToken(newToken, data.refresh_token);
-                }
-                delete refreshTokenStore[token];
-                // Drop the old persisted row too — its token was rotated upstream.
-                await deleteRefreshToken(token);
                 // Same account, new key: keep the account id for the trial count and learn the flag for the new key.
                 rememberAccount(newToken, knownAccount(token));
                 routing.prefetch(newToken);
@@ -488,16 +480,10 @@ export async function startRemoteServer(ctx) {
               signal: AbortSignal.timeout(10000)
             });
             if (refreshResp.ok) {
-              const refreshData = await refreshResp.json();
-              const newToken = refreshData.access_token || refreshData.api_key;
+              // Only legacy Google/GitHub connectors have a refresh token: switch them to a key.
+              const newToken = await keyFromRefresh(apiKey, await refreshResp.json());
               if (newToken) {
-                if (refreshData.refresh_token) {
-                  refreshTokenStore[newToken] = { token: refreshData.refresh_token, createdAt: Date.now() };
-                  await saveRefreshToken(newToken, refreshData.refresh_token);
-                }
-                delete refreshTokenStore[apiKey];
-                await deleteRefreshToken(apiKey);
-                // Retry the tool call with new token
+                // Retry the tool call with the connector's new key
                 const retryResp = await fetch(`${API_URL}/api/v10/mcp/tools/execute`, {
                   method: 'POST',
                   headers: {
@@ -1235,6 +1221,24 @@ export async function startRemoteServer(ctx) {
     return full_key || null;
   }
 
+  const SIGN_IN_MINT_FAILED = 'Sign-in could not finish: pūrmemo could not create a key for this connector. Nothing was saved. Please sign in again.';
+
+  // ── Connectors signed in with Google/GitHub before 2026-11-30 ──
+  // They hold live's JWT plus a refresh token. Their next successful refresh is
+  // their last: the fresh JWT mints the connector's own key (same helper as
+  // sign-in), the refresh token is dropped and the key serves from then on. If
+  // the mint fails the refresh counts as failed (sign in again); the fresh JWT
+  // never serves. Returns the key, or null.
+  async function keyFromRefresh(oldToken, refreshData) {
+    delete refreshTokenStore[oldToken];
+    await deleteRefreshToken(oldToken);
+    if (refreshData?.api_key && !refreshData?.access_token) return refreshData.api_key;
+    const jwt = refreshData?.access_token;
+    const key = jwt ? await mintOAuthApiKey(jwt).catch(() => null) : null;
+    structuredLog.info('legacy JWT connector refreshed', { switched_to_key: Boolean(key) });
+    return key;
+  }
+
   // ── Shared: build OAuth redirect URL from params ──────────────────────────
   function buildAuthorizeRedirect(sessionParam: string, params?: string): string {
     if (!params) return `/oauth/authorize?session=${encodeURIComponent(sessionParam)}`;
@@ -1404,7 +1408,7 @@ export async function startRemoteServer(ctx) {
   // ── OAuth: Callback (from social login) ──
   app.get('/oauth/callback', async (req, res) => {
     try {
-      const { token, refresh_token: callbackRefreshToken, state, error } = req.query;
+      const { token, state, error } = req.query;
       if (error) {
         // Provider error codes are plain tokens (access_denied …); echo only that shape, as text.
         const safeError = String(error).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || 'unknown_error';
@@ -1436,25 +1440,25 @@ export async function startRemoteServer(ctx) {
       });
       if (!meResp.ok) return res.status(401).send('Invalid token');
 
-      // Store refresh token in-memory AND persist so a Render restart can't
-      // wipe the user's silent-refresh path (the whole point of mcp_refresh_tokens).
-      if (callbackRefreshToken) {
-        refreshTokenStore[token] = { token: callbackRefreshToken, createdAt: Date.now() };
-        await saveRefreshToken(token, callbackRefreshToken);
-      }
-
       // redirect_uri was validated at /oauth/authorize, but the state blob that
       // carried it here is client-supplied, so validate again before minting a code.
       const callbackRedirectUri = validateRedirectUri(decodedParams.redirect_uri);
       if (!callbackRedirectUri || !isAllowedRedirectTarget(callbackRedirectUri)) return res.status(400).type('text').send('Invalid redirect_uri');
 
+      // Google/GitHub sign-in ends like email sign-in (2026-11-30): live's JWT is
+      // used once, to mint the connector its own key, and only the key is handed
+      // to the client. A connector holding a JWT looks like the phone app to
+      // next's per-key lock, so a failed mint fails sign-in; it never falls back
+      // to the JWT. The provider's refresh token is not kept: a key needs none.
+      const connectorKey = await mintOAuthApiKey(token).catch(() => null);
+      if (!connectorKey) return res.status(502).type('text').send(SIGN_IN_MINT_FAILED);
+
       // Generate MCP authorization code
       const authCode = generateCode();
       storeAuthCode({
-        code: authCode, apiKey: token, clientId: decodedParams.client_id,
+        code: authCode, apiKey: connectorKey, clientId: decodedParams.client_id,
         redirectUri: callbackRedirectUri, codeChallenge: decodedParams.code_challenge,
-        codeChallengeMethod: decodedParams.code_challenge_method || 'S256',
-        refreshToken: callbackRefreshToken
+        codeChallengeMethod: decodedParams.code_challenge_method || 'S256'
       });
 
       const finalRedirect = buildCallbackUrl(callbackRedirectUri, authCode, decodedParams.state);
