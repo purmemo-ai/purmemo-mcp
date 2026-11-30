@@ -23,6 +23,8 @@ before(async () => {
       if (authMe === 'reject') return { ok: false, status: 401, json: async () => ({}), text: async () => '' };
       return { ok: true, status: 200, json: async () => ({ email: 'test@example.com' }), text: async () => '' };
     }
+    // The social callback mints the connector its own key (2026-11-30).
+    if (u.endsWith('/api/v1/api-keys/')) return { ok: true, status: 200, json: async () => (init?.method === 'POST' ? { full_key: 'sk-purmemo-test' } : { api_keys: [] }), text: async () => '' };
     return { ok: false, status: 503, json: async () => ({}), text: async () => '' };
   };
   const { startRemoteServer } = await import('../dist/remote/start.js');

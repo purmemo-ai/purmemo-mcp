@@ -270,48 +270,10 @@ export async function startRemoteServer(ctx) {
         return token;
       }
       if (resp.status >= 500) throw new BackendUnavailableError(`auth/me ${resp.status}`);
-      // Silent token refresh if 401 and we have a refresh token.
-      // Cache MISS in-memory → fall back to durable DB store (survives restarts).
-      if (resp.status === 401) {
-        let refreshToken = refreshTokenStore[token]?.token;
-        if (!refreshToken) {
-          const persisted = await loadRefreshToken(token);
-          if (persisted) {
-            refreshToken = persisted;
-            // Re-hydrate the in-memory cache so subsequent calls are fast.
-            refreshTokenStore[token] = { token: persisted, createdAt: Date.now() };
-          }
-        }
-        if (refreshToken) {
-          try {
-            const refreshResp = await fetch(`${API_URL}/api/v1/auth/refresh`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ refresh_token: refreshToken }),
-              signal: AbortSignal.timeout(10000)
-            });
-            if (refreshResp.ok) {
-              const data = await refreshResp.json();
-              const newToken = data.access_token || data.api_key;
-              if (newToken) {
-                if (data.refresh_token) {
-                  refreshTokenStore[newToken] = { token: data.refresh_token, createdAt: Date.now() };
-                  // Persist alongside the in-memory write so a restart can't lose it.
-                  await saveRefreshToken(newToken, data.refresh_token);
-                }
-                delete refreshTokenStore[token];
-                // Drop the old persisted row too — its token was rotated upstream.
-                await deleteRefreshToken(token);
-                // Same account, new key: keep the account id for the trial count and learn the flag for the new key.
-                rememberAccount(newToken, knownAccount(token));
-                routing.prefetch(newToken);
-                accountFeatures.prefetch(newToken);
-                return newToken;
-              }
-            }
-          } catch {}
-        }
-      }
+      // A refused token is never refreshed (2026-11-30): only connectors signed in with
+      // Google/GitHub before then hold live's JWT plus a refresh token, and they must
+      // sign in again (which mints their own key). Their stored refresh token is dropped.
+      if (resp.status === 401) await dropLegacyRefreshToken(token);
       return null;
     } catch (e) {
       if (e instanceof BackendUnavailableError) throw e;
@@ -469,58 +431,11 @@ export async function startRemoteServer(ctx) {
       });
 
       if (resp.status === 401) {
-        // Silent token refresh — try refreshing before telling user to reconnect.
-        // Cache MISS in-memory → fall back to durable DB store (survives restarts).
-        let refreshTokenForRetry = refreshTokenStore[apiKey]?.token;
-        if (!refreshTokenForRetry) {
-          const persisted = await loadRefreshToken(apiKey);
-          if (persisted) {
-            refreshTokenForRetry = persisted;
-            refreshTokenStore[apiKey] = { token: persisted, createdAt: Date.now() };
-          }
-        }
-        if (refreshTokenForRetry) {
-          try {
-            const refreshResp = await fetch(`${API_URL}/api/v1/auth/refresh`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ refresh_token: refreshTokenForRetry }),
-              signal: AbortSignal.timeout(10000)
-            });
-            if (refreshResp.ok) {
-              const refreshData = await refreshResp.json();
-              const newToken = refreshData.access_token || refreshData.api_key;
-              if (newToken) {
-                if (refreshData.refresh_token) {
-                  refreshTokenStore[newToken] = { token: refreshData.refresh_token, createdAt: Date.now() };
-                  await saveRefreshToken(newToken, refreshData.refresh_token);
-                }
-                delete refreshTokenStore[apiKey];
-                await deleteRefreshToken(apiKey);
-                // Retry the tool call with new token
-                const retryResp = await fetch(`${API_URL}/api/v10/mcp/tools/execute`, {
-                  method: 'POST',
-                  headers: {
-                    'Authorization': `Bearer ${newToken}`,
-                    'Content-Type': 'application/json',
-                    'User-Agent': USER_AGENT
-                  },
-                  body: JSON.stringify({ tool: toolName, arguments: toolArgs }),
-                  signal: AbortSignal.timeout(30000)
-                });
-                if (retryResp.ok) {
-                  structuredLog.info('Silent token refresh succeeded', { tool: toolName });
-                  return await retryResp.json();
-                }
-              }
-            }
-          } catch (e) {
-            structuredLog.warn('Silent token refresh failed', { error: e.message });
-          }
-        }
+        // Never refreshed (2026-11-30): see validateApiKeyFromRequest. Sign in again.
+        await dropLegacyRefreshToken(apiKey);
         return {
           isError: true,
-          content: [{ type: 'text', text: 'Session expired. Please reconnect via Settings → Connectors → purmemo → Uninstall then re-add.' }]
+          content: [{ type: 'text', text: 'Session expired. Please sign in again: reconnect via Settings → Connectors → purmemo → Uninstall then re-add.' }]
         };
       }
 
@@ -1198,32 +1113,21 @@ export async function startRemoteServer(ctx) {
     res.type('html').send(html);
   });
 
-  // ── Helper: mint or reuse a long-lived API key for OAuth sessions ────────────
+  // ── Helper: mint a long-lived API key for an OAuth sign-in ────────────────
   // JWTs expire in 4 hours and refresh tokens are in-memory (wiped on Render restart).
   // API keys are stored in v1_mvp.api_keys (DB), survive restarts, and last 365 days.
-  async function mintOAuthApiKey(jwtToken: string): Promise<string | null> {
-    const keyName = `claude.ai (${new Date().toISOString().split('T')[0]})`;
+  // The key is named after the client ("claude.ai (date)", "chatgpt.com (date)") so a
+  // sign-in replaces only that client's previous key. Mint first; only after the mint
+  // succeeds is the previous key of the same client revoked (never the new one), so a
+  // failed mint leaves the account exactly as it was.
+  async function mintOAuthApiKey(jwtToken: string, clientName: string = DEFAULT_KEY_CLIENT): Promise<string | null> {
+    const keyName = `${clientName} (${new Date().toISOString().split('T')[0]})`;
     const headers = {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${jwtToken}`,
       'User-Agent': USER_AGENT,
     };
 
-    // Check for existing active claude.ai key to avoid accumulation on reconnect
-    try {
-      const listResp = await fetch(`${API_URL}/api/v1/api-keys/`, { headers, signal: AbortSignal.timeout(8000) });
-      if (listResp.ok) {
-        const { api_keys } = await listResp.json();
-        const existing = api_keys?.find((k: any) => k.name?.startsWith('claude.ai') && k.is_active);
-        if (existing?.key_prefix) {
-          // Can't return the full key (only prefix is stored) — mint a fresh one
-          // but revoke the old one first to keep the account clean
-          await fetch(`${API_URL}/api/v1/api-keys/${existing.id}`, { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) }).catch(() => {});
-        }
-      }
-    } catch { /* non-fatal — proceed to mint */ }
-
-    // Mint a new long-lived API key
     const mintResp = await fetch(`${API_URL}/api/v1/api-keys/`, {
       method: 'POST',
       headers,
@@ -1231,8 +1135,53 @@ export async function startRemoteServer(ctx) {
       signal: AbortSignal.timeout(8000),
     });
     if (!mintResp.ok) return null;
-    const { full_key } = await mintResp.json();
-    return full_key || null;
+    const minted = await mintResp.json();
+    if (!minted?.full_key) return null;
+
+    // Revoke this client's previous key, to avoid accumulation on reconnect. Non-fatal.
+    try {
+      const listResp = await fetch(`${API_URL}/api/v1/api-keys/`, { headers, signal: AbortSignal.timeout(8000) });
+      if (listResp.ok) {
+        const { api_keys } = await listResp.json();
+        const newId = minted.api_key?.id;
+        const previous = api_keys?.find((k: any) => k.is_active && k.id !== newId && k.name?.startsWith(`${clientName} (`));
+        if (previous?.id && newId) {
+          await fetch(`${API_URL}/api/v1/api-keys/${previous.id}`, { method: 'DELETE', headers, signal: AbortSignal.timeout(5000) }).catch(() => {});
+        }
+      }
+    } catch { /* non-fatal — the new key works either way */ }
+    return minted.full_key;
+  }
+
+  // The client a key is for = the host of the OAuth redirect_uri (www. dropped). Without
+  // one (no params), claude.ai, which is what every key was named before 2026-11-30.
+  const DEFAULT_KEY_CLIENT = 'claude.ai';
+  function keyClientFrom(redirectUri) {
+    try {
+      const u = new URL(String(redirectUri));
+      // An app scheme with no host (cursor://…) is named after its scheme.
+      const host = (u.hostname || u.protocol.replace(/:$/, '')).replace(/^www\./, '');
+      return /^[a-z0-9.+-]{1,100}$/i.test(host) ? host : DEFAULT_KEY_CLIENT;
+    } catch { return DEFAULT_KEY_CLIENT; }
+  }
+  function keyClientFromParams(params) {
+    if (!params) return DEFAULT_KEY_CLIENT;
+    try { return keyClientFrom(JSON.parse(Buffer.from(String(params), 'base64').toString()).redirect_uri); }
+    catch { return DEFAULT_KEY_CLIENT; }
+  }
+
+  const SIGN_IN_MINT_FAILED = 'Sign-in could not finish: pūrmemo could not create a key for this connector. Nothing was saved. Please sign in again.';
+
+  // ── Connectors signed in with Google/GitHub before 2026-11-30 ──
+  // They hold live's JWT plus a refresh token. They keep working until the JWT
+  // expires (about 4 hours); then the token is refused, the refresh token is
+  // dropped here and the client is asked to sign in again, which mints a key.
+  // They are never refreshed into a fresh JWT, and nothing is minted or revoked here.
+  async function dropLegacyRefreshToken(token) {
+    if (!refreshTokenStore[token] && !(await loadRefreshToken(token))) return;
+    delete refreshTokenStore[token];
+    await deleteRefreshToken(token);
+    structuredLog.info('legacy JWT connector refused: refresh token dropped, sign-in required');
   }
 
   // ── Shared: build OAuth redirect URL from params ──────────────────────────
@@ -1275,7 +1224,7 @@ export async function startRemoteServer(ctx) {
       if (!jwt) return res.status(500).send('No token returned from login');
 
       // Mint a long-lived API key — survives Render restarts and 4hr JWT expiry
-      const longLivedKey = await mintOAuthApiKey(jwt);
+      const longLivedKey = await mintOAuthApiKey(jwt, keyClientFromParams(params));
       if (!longLivedKey) return res.status(500).send('Failed to provision API key');
 
       const sessionParam = Buffer.from(longLivedKey).toString('base64');
@@ -1311,7 +1260,7 @@ export async function startRemoteServer(ctx) {
       }
 
       // Mint a long-lived API key — survives Render restarts and 4hr JWT expiry
-      const longLivedKey = await mintOAuthApiKey(jwt);
+      const longLivedKey = await mintOAuthApiKey(jwt, keyClientFromParams(params));
       if (!longLivedKey) {
         const loginUrl = params ? `/login?params=${encodeURIComponent(params)}&signup_complete=1` : '/login?signup_complete=1';
         return res.redirect(loginUrl);
@@ -1404,7 +1353,7 @@ export async function startRemoteServer(ctx) {
   // ── OAuth: Callback (from social login) ──
   app.get('/oauth/callback', async (req, res) => {
     try {
-      const { token, refresh_token: callbackRefreshToken, state, error } = req.query;
+      const { token, state, error } = req.query;
       if (error) {
         // Provider error codes are plain tokens (access_denied …); echo only that shape, as text.
         const safeError = String(error).replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 64) || 'unknown_error';
@@ -1436,25 +1385,25 @@ export async function startRemoteServer(ctx) {
       });
       if (!meResp.ok) return res.status(401).send('Invalid token');
 
-      // Store refresh token in-memory AND persist so a Render restart can't
-      // wipe the user's silent-refresh path (the whole point of mcp_refresh_tokens).
-      if (callbackRefreshToken) {
-        refreshTokenStore[token] = { token: callbackRefreshToken, createdAt: Date.now() };
-        await saveRefreshToken(token, callbackRefreshToken);
-      }
-
       // redirect_uri was validated at /oauth/authorize, but the state blob that
       // carried it here is client-supplied, so validate again before minting a code.
       const callbackRedirectUri = validateRedirectUri(decodedParams.redirect_uri);
       if (!callbackRedirectUri || !isAllowedRedirectTarget(callbackRedirectUri)) return res.status(400).type('text').send('Invalid redirect_uri');
 
+      // Google/GitHub sign-in ends like email sign-in (2026-11-30): live's JWT is
+      // used once, to mint the connector its own key, and only the key is handed
+      // to the client. A connector holding a JWT looks like the phone app to
+      // next's per-key lock, so a failed mint fails sign-in; it never falls back
+      // to the JWT. The provider's refresh token is not kept: a key needs none.
+      const connectorKey = await mintOAuthApiKey(token, keyClientFrom(callbackRedirectUri)).catch(() => null);
+      if (!connectorKey) return res.status(502).type('text').send(SIGN_IN_MINT_FAILED);
+
       // Generate MCP authorization code
       const authCode = generateCode();
       storeAuthCode({
-        code: authCode, apiKey: token, clientId: decodedParams.client_id,
+        code: authCode, apiKey: connectorKey, clientId: decodedParams.client_id,
         redirectUri: callbackRedirectUri, codeChallenge: decodedParams.code_challenge,
-        codeChallengeMethod: decodedParams.code_challenge_method || 'S256',
-        refreshToken: callbackRefreshToken
+        codeChallengeMethod: decodedParams.code_challenge_method || 'S256'
       });
 
       const finalRedirect = buildCallbackUrl(callbackRedirectUri, authCode, decodedParams.state);
