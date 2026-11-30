@@ -7,8 +7,10 @@
  * refresh token), so those connectors looked like the phone app. Now the social
  * callback uses the JWT once, to mint a key through the same helper as the email
  * flow; if that fails, sign-in fails plainly and the JWT is never stored.
- * Connectors signed in the old way hold a JWT plus a refresh token: their next
- * successful refresh mints a key, switches to it and drops the refresh token.
+ * The key is named after the client (redirect_uri host) and minted before the
+ * client's previous key is revoked. Connectors signed in the old way (JWT plus
+ * refresh token) work until the JWT expires, then must sign in again: they are
+ * never refreshed, minted for or revoked.
  *
  * Boots the real Express app from dist with live mocked (no network). The
  * refresh-token store is turned on with throwaway secrets so the legacy path
@@ -35,7 +37,7 @@ const seal = (plain) => {
   return `${iv.toString('hex')}:${enc.toString('hex')}:${c.getAuthTag().toString('hex')}`;
 };
 
-let base, srv, calls, mintMode, valid, expired, persisted, mintCount, executeOk;
+let base, srv, calls, mintMode, valid, expired, persisted, mintCount, executeOk, keys;
 const realFetch = globalThis.fetch;
 const local = (path, init) => realFetch(base + path, { redirect: 'manual', ...init });
 const res = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body, text: async () => JSON.stringify(body) });
@@ -50,13 +52,19 @@ before(async () => {
     calls.push({ u, method, bearer, body: init.body });
     if (u === `${LIVE}/api/v1/auth/me`) return valid.has(bearer) ? res(200, { user_id: 'acct-1', email: 'a@example.com' }) : res(401, {});
     if (u === `${LIVE}/api/v1/auth/login`) return res(200, { access_token: EMAIL_JWT });
-    if (u === `${LIVE}/api/v1/api-keys/` && method === 'GET') return res(200, { api_keys: [] });
+    if (u === `${LIVE}/api/v1/api-keys/` && method === 'GET') return res(200, { api_keys: keys.filter((k) => k.is_active).slice().reverse() }); // newest first, like live
     if (u === `${LIVE}/api/v1/api-keys/` && method === 'POST') {
       if (mintMode === 'fail') return res(500, { detail: 'boom' });
       if (mintMode === 'throw') throw new TypeError('fetch failed');
       const key = `sk-purmemo-minted-${++mintCount}`;
-      valid.add(key);
-      return res(201, { full_key: key });
+      const row = { id: `id-${mintCount}`, name: JSON.parse(init.body).name, is_active: true };
+      keys.push(row); valid.add(key);
+      return res(201, { api_key: row, full_key: key });
+    }
+    if (u.startsWith(`${LIVE}/api/v1/api-keys/`) && method === 'DELETE') {
+      const row = keys.find((k) => k.id === u.split('/').pop());
+      if (!row) return res(404, {});
+      row.is_active = false; return { ok: true, status: 204, json: async () => ({}), text: async () => '' };
     }
     if (u === `${LIVE}/api/v1/auth/refresh`) {
       const rt = JSON.parse(init.body).refresh_token;
@@ -90,19 +98,21 @@ before(async () => {
 });
 after(() => { globalThis.fetch = realFetch; srv?.close(); });
 beforeEach(() => {
-  calls = []; mintMode = 'ok'; valid = new Set([SOCIAL_JWT]); expired = new Set(); persisted = {}; mintCount = 0;
+  calls = []; mintMode = 'ok'; valid = new Set([SOCIAL_JWT]); expired = new Set(); persisted = {}; mintCount = 0; keys = [];
   executeOk = () => true;
 });
 
 const VERIFIER = 'v'.repeat(48);
 const CHALLENGE = createHash('sha256').update(VERIFIER).digest('base64url');
-const PARAMS = Buffer.from(JSON.stringify({ client_id: 'claude-x', redirect_uri: 'https://claude.ai/cb', code_challenge: CHALLENGE, code_challenge_method: 'S256' })).toString('base64');
+const paramsFor = (redirect_uri) => Buffer.from(JSON.stringify({ client_id: 'claude-x', redirect_uri, code_challenge: CHALLENGE, code_challenge_method: 'S256' })).toString('base64');
+const PARAMS = paramsFor('https://claude.ai/cb');
 const mints = () => calls.filter((c) => c.u === `${LIVE}/api/v1/api-keys/` && c.method === 'POST');
 const refreshes = () => calls.filter((c) => c.u === `${LIVE}/api/v1/auth/refresh`);
+const revokes = () => calls.filter((c) => c.method === 'DELETE' && c.u.includes('/api/v1/api-keys/'));
 const NAME = /^claude\.ai \(\d{4}-\d{2}-\d{2}\)$/;
 
-async function socialSignIn(provider = 'google', extra = { refresh_token: 'rt-social' }) {
-  const login = await local(`/oauth/${provider}/login?params=${encodeURIComponent(PARAMS)}`);
+async function socialSignIn(provider = 'google', extra = { refresh_token: 'rt-social' }, params = PARAMS) {
+  const login = await local(`/oauth/${provider}/login?params=${encodeURIComponent(params)}`);
   const state = new URL(login.headers.get('location')).searchParams.get('state');
   return local('/oauth/callback?' + new URLSearchParams({ token: SOCIAL_JWT, state, ...extra }));
 }
@@ -145,7 +155,7 @@ describe('Google/GitHub sign-in mints the connector its own key', () => {
     assert.equal(social[0].bearer, SOCIAL_JWT, 'minted with the JWT the provider handed back');
     assert.match(JSON.parse(social[0].body).name, NAME);
     const jwtUses = calls.filter((c) => c.bearer === SOCIAL_JWT).map((c) => `${c.method} ${c.u.replace(LIVE, '')}`);
-    assert.deepEqual(jwtUses, ['GET /api/v1/auth/me', 'GET /api/v1/api-keys/', 'POST /api/v1/api-keys/'], 'validate, then the email flow\'s mint, nothing else');
+    assert.deepEqual(jwtUses, ['GET /api/v1/auth/me', 'POST /api/v1/api-keys/', 'GET /api/v1/api-keys/'], 'validate, then the email flow\'s mint (mint first, then look for a previous key), nothing else');
 
     calls = [];
     const email = await local('/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -160,6 +170,7 @@ describe('Google/GitHub sign-in mints the connector its own key', () => {
   for (const mode of ['fail', 'throw']) {
     it(`minting ${mode === 'fail' ? 'refused by live' : 'unreachable'}: sign-in fails plainly, no code, the JWT is never stored`, async () => {
       mintMode = mode;
+      keys.push({ id: 'id-old', name: 'claude.ai (2026-11-01)', is_active: true });
       const r = await socialSignIn();
       assert.equal(r.status, 502);
       assert.match(r.headers.get('content-type'), /^text\/plain/);
@@ -167,6 +178,8 @@ describe('Google/GitHub sign-in mints the connector its own key', () => {
       assert.match(text, /sign in again/i);
       assert.ok(!text.includes('code='), 'no authorization code is issued');
       assert.deepEqual(persisted, {}, 'no refresh token persisted for the JWT');
+      assert.equal(revokes().length, 0, 'mint first: a failed mint revokes nothing');
+      assert.equal(keys.find((k) => k.id === 'id-old').is_active, true, 'the previous key still works');
       // Nothing about the JWT was kept: once it expires, it cannot be refreshed into a session.
       valid.delete(SOCIAL_JWT); calls = [];
       const init = await rpc(SOCIAL_JWT, 'initialize', { protocolVersion: '2025-03-26' });
@@ -212,53 +225,77 @@ describe('email sign-in is unchanged', () => {
   });
 });
 
+describe('keys are per client: mint first, then revoke only the same client\'s previous key', () => {
+  it('another client\'s key survives a sign-in; the same client\'s previous key is revoked after the mint', async () => {
+    keys.push({ id: 'id-chatgpt', name: 'chatgpt.com (2026-11-01)', is_active: true }, { id: 'id-old-claude', name: 'claude.ai (2026-11-01)', is_active: true });
+    const r = await socialSignIn();
+    assert.equal(r.status, 200);
+    assert.match(JSON.parse(mints()[0].body).name, NAME);
+    assert.deepEqual(revokes().map((c) => c.u.split('/').pop()), ['id-old-claude']);
+    assert.ok(calls.indexOf(mints()[0]) < calls.indexOf(revokes()[0]), 'revoked only after the mint succeeded');
+    assert.equal(keys.find((k) => k.id === 'id-chatgpt').is_active, true);
+    assert.equal(keys.find((k) => k.id === 'id-1').is_active, true, 'the new key is never revoked');
+  });
+  it('a ChatGPT sign-in is named after chatgpt.com and leaves claude.ai\'s key alone', async () => {
+    keys.push({ id: 'id-claude', name: 'claude.ai (2026-11-01)', is_active: true });
+    const r = await socialSignIn('google', {}, paramsFor('https://chatgpt.com/connector_platform_oauth_redirect'));
+    assert.equal(r.status, 200);
+    assert.match(JSON.parse(mints()[0].body).name, /^chatgpt\.com \(\d{4}-\d{2}-\d{2}\)$/);
+    assert.equal(revokes().length, 0);
+    assert.equal(keys.find((k) => k.id === 'id-claude').is_active, true);
+  });
+  it('email sign-in follows the same rule: named after the client, previous key revoked after the mint', async () => {
+    keys.push({ id: 'id-chatgpt', name: 'chatgpt.com (2026-11-01)', is_active: true }, { id: 'id-old-claude', name: 'claude.ai (2026-11-01)', is_active: true });
+    const r = await local('/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ email: 'a@example.com', password: 'pw', params: PARAMS }).toString() });
+    assert.equal(r.status, 302);
+    assert.deepEqual(revokes().map((c) => c.u.split('/').pop()), ['id-old-claude']);
+    assert.ok(calls.indexOf(mints()[0]) < calls.indexOf(revokes()[0]));
+    assert.equal(keys.find((k) => k.id === 'id-chatgpt').is_active, true);
+  });
+  it('email sign-in with a failed mint revokes nothing', async () => {
+    keys.push({ id: 'id-old-claude', name: 'claude.ai (2026-11-01)', is_active: true }); mintMode = 'fail';
+    const r = await local('/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ email: 'a@example.com', password: 'pw', params: PARAMS }).toString() });
+    assert.equal(r.status, 500);
+    assert.equal(revokes().length, 0);
+    assert.equal(keys[0].is_active, true);
+  });
+});
+
 describe('connectors signed in with Google/GitHub before this change (JWT + refresh token)', () => {
   const seedLegacy = () => { persisted[sha(LEGACY_JWT)] = seal('rt-legacy'); };
+  const noMintNoRevokeNoRefresh = () => {
+    assert.equal(refreshes().length, 0, 'never refreshed');
+    assert.equal(mints().length, 0, 'nothing minted');
+    assert.equal(revokes().length, 0, 'nothing revoked');
+    assert.deepEqual(persisted, {}, 'its stored refresh token is dropped');
+  };
 
-  it('new session: the next refresh mints a key, the session uses it, the refresh token is dropped', async () => {
-    seedLegacy();
-    const init = await rpc(LEGACY_JWT, 'initialize', { protocolVersion: '2025-03-26' }); // JWT expired → refresh
+  it('until its JWT expires (about 4 hours) it keeps working, unchanged', async () => {
+    seedLegacy(); valid.add(LEGACY_JWT);
+    const init = await rpc(LEGACY_JWT, 'initialize', { protocolVersion: '2025-03-26' });
     assert.equal(init.status, 200);
-    assert.equal(refreshes().length, 1);
-    assert.equal(mints().length, 1);
-    assert.equal(mints()[0].bearer, FRESH_JWT, 'the fresh JWT is used once, to mint');
-    assert.match(JSON.parse(mints()[0].body).name, NAME);
-    assert.deepEqual(persisted, {}, 'old row deleted, the rotated refresh token is not saved');
-    calls = [];
-    const out = await toolText(await rpc(LEGACY_JWT, 'tools/call', { name: 'recall_memories', arguments: { query: 'q' } }, init.headers.get('mcp-session-id')));
-    assert.equal(out, 'served for sk-purmemo-minted-1');
-    assert.ok(calls.every((c) => c.bearer !== FRESH_JWT && c.bearer !== LEGACY_JWT));
+    assert.equal(await toolText(await rpc(LEGACY_JWT, 'tools/call', { name: 'recall_memories', arguments: { query: 'q' } }, init.headers.get('mcp-session-id'))), `served for ${LEGACY_JWT}`);
+    assert.equal(refreshes().length, 0); assert.equal(mints().length, 0);
   });
 
-  it('new session, mint fails: refused with the sign-in prompt (401), never served on the JWT', async () => {
-    seedLegacy(); mintMode = 'fail';
+  it('JWT expired, new session: a clean 401 sign-in prompt; no refresh, no mint, no revoke', async () => {
+    seedLegacy(); keys.push({ id: 'id-other', name: 'claude.ai (2026-11-01)', is_active: true });
     const init = await rpc(LEGACY_JWT, 'initialize', { protocolVersion: '2025-03-26' });
     assert.equal(init.status, 401);
     assert.match(init.headers.get('www-authenticate') || '', /^Bearer resource_metadata=/);
-    assert.ok(!calls.some((c) => c.bearer === FRESH_JWT && c.u.endsWith('/tools/execute')));
-    assert.equal(persisted['' + sha(FRESH_JWT)], undefined, 'the fresh JWT\'s refresh token is not saved');
+    noMintNoRevokeNoRefresh();
+    assert.equal(keys[0].is_active, true, 'another connector\'s key is untouched');
   });
 
-  it('mid-session expiry: the tool call is retried on a freshly minted key', async () => {
-    seedLegacy(); valid.add(LEGACY_JWT);
-    const init = await rpc(LEGACY_JWT, 'initialize', { protocolVersion: '2025-03-26' }); // still valid: no refresh yet
-    assert.equal(init.status, 200);
-    assert.equal(refreshes().length, 0);
-    expired.add(LEGACY_JWT); calls = [];
-    const out = await toolText(await rpc(LEGACY_JWT, 'tools/call', { name: 'recall_memories', arguments: { query: 'q' } }, init.headers.get('mcp-session-id')));
-    assert.equal(out, 'served for sk-purmemo-minted-1');
-    assert.equal(mints().length, 1); assert.equal(mints()[0].bearer, FRESH_JWT);
-    assert.ok(!calls.some((c) => c.bearer === FRESH_JWT && c.u.endsWith('/tools/execute')), 'the fresh JWT never serves a tool call');
-    assert.deepEqual(persisted, {});
-  });
-
-  it('mid-session expiry, mint fails: a plain "sign in again" answer, never the fresh JWT', async () => {
+  it('JWT expires mid-session: the tool call answers "sign in again"; no refresh, no mint, no revoke', async () => {
     seedLegacy(); valid.add(LEGACY_JWT);
     const init = await rpc(LEGACY_JWT, 'initialize', { protocolVersion: '2025-03-26' });
-    expired.add(LEGACY_JWT); mintMode = 'fail'; calls = [];
+    assert.equal(init.status, 200);
+    expired.add(LEGACY_JWT); calls = [];
     const out = await toolText(await rpc(LEGACY_JWT, 'tools/call', { name: 'recall_memories', arguments: { query: 'q' } }, init.headers.get('mcp-session-id')));
-    assert.match(out, /reconnect|sign in again/i);
-    assert.ok(!calls.some((c) => c.bearer === FRESH_JWT && c.u.endsWith('/tools/execute')));
-    assert.deepEqual(persisted, {});
+    assert.match(out, /sign in again/i);
+    noMintNoRevokeNoRefresh();
   });
 });
