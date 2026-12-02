@@ -456,7 +456,7 @@ async function saveSingleContent(content, title, tags = [], metadata = {}, memor
   const sessionId = readCurrentSessionId();
   const payload: Record<string, unknown> = {
     content,
-    title,
+    ...(title === undefined ? {} : { title }),
     tags: [...tags, 'complete-conversation'],
     platform: PLATFORM,
     source_type: SOURCE_TYPE,
@@ -568,7 +568,12 @@ export async function handleSaveConversation(args) {
     const intelligentContext = extractProjectContext(content);
 
     let title = args.title;
-    if (!title || title.startsWith('Conversation 202')) {
+    // A save by memoryId targets a document that already has a title: never invent one for it. A title the
+    // caller gave is sent; otherwise none is, and the server keeps the document's own.
+    const savingByMemoryId = typeof args.memoryId === 'string' && args.memoryId.trim() !== '';
+    if (savingByMemoryId && (typeof title !== 'string' || title.trim() === '' || title.startsWith('Conversation 202'))) {
+      title = undefined;
+    } else if (!title || title.startsWith('Conversation 202')) {
       title = generateIntelligentTitle(intelligentContext, content);
       structuredLog.debug('Generated intelligent title', {
         request_id: requestId,
