@@ -28,6 +28,10 @@ export const ALIASES: Record<string, string[]> = {
   memory_id: ['memoryId', 'memoryID'],
 };
 
+/** Tool + field pairs where the aliases above must NOT apply. save_conversation's memoryId means "save by id":
+ *  only that exact key may trigger it, so a stray `id` / `memory_id` stays unknown and ignored, as before it existed. */
+const NO_ALIASES = new Set(['save_conversation:memoryId']);
+
 /** Inputs any tool may receive without being declared (added by wrappers, not by the tool). */
 const ALWAYS_ALLOWED = new Set(['account']);
 
@@ -82,7 +86,7 @@ export function checkToolInput(toolName: string, rawArgs: unknown, tools: any[])
 
   // 1. Older spellings → published name, only for names this tool declares and the caller left empty.
   for (const name of declared) {
-    if (!isEmpty(args[name])) continue;
+    if (!isEmpty(args[name]) || NO_ALIASES.has(`${toolName}:${name}`)) continue;
     for (const alt of ALIASES[name] || []) {
       if (declared.has(alt) || isEmpty(args[alt])) continue;
       args[name] = args[alt];

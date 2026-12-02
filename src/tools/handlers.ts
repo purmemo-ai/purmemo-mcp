@@ -440,7 +440,7 @@ async function saveChunkedContent(content, title, tags = [], metadata = {}) {
   };
 }
 
-async function saveSingleContent(content, title, tags = [], metadata = {}) {
+async function saveSingleContent(content, title, tags = [], metadata = {}, memoryId = null) {
   structuredLog.debug('Saving single content', {
     char_count: content.length,
     title
@@ -456,13 +456,17 @@ async function saveSingleContent(content, title, tags = [], metadata = {}) {
   const sessionId = readCurrentSessionId();
   const payload: Record<string, unknown> = {
     content,
-    title,
+    ...(title === undefined ? {} : { title }),
     tags: [...tags, 'complete-conversation'],
     platform: PLATFORM,
     source_type: SOURCE_TYPE,
-    conversation_id: metadata.conversationId || null,
-    // 'title' when the id is a title slug (server re-keys on a title collision).
-    conversation_id_source: metadata.conversationIdSource || 'explicit',
+    // By memory id the server finds the document itself: no conversation_id unless the caller gave one.
+    ...(memoryId && !metadata.conversationId ? {} : {
+      conversation_id: metadata.conversationId || null,
+      // 'title' when the id is a title slug (server re-keys on a title collision).
+      conversation_id_source: metadata.conversationIdSource || 'explicit',
+    }),
+    ...(memoryId ? { memory_id: memoryId } : {}),
     mode: metadata._mode || 'replace',
     metadata: {
       ...metadata,
@@ -478,17 +482,17 @@ async function saveSingleContent(content, title, tags = [], metadata = {}) {
     body: wafSafeBody(payload)
   });
 
-  const memoryId = data.id || data.memory_id;
+  const savedId = data.id || data.memory_id;
   const wasUpdated = data.updated === true;
 
   structuredLog.info('Single content saved', {
-    memory_id: memoryId,
+    memory_id: savedId,
     char_count: content.length,
     was_update: wasUpdated
   });
 
   return {
-    memoryId,
+    memoryId: savedId,
     size: content.length,
     wasUpdated,
     wisdomSuggestion: data.wisdom_suggestion || null
@@ -520,6 +524,33 @@ function formatWisdomSuggestion(wisdomSuggestion) {
 // Tool handlers
 // ============================================================================
 
+const MEMORY_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// The server's refusals for a save by memory id (api #168), as sentences: what happened and what to do.
+const MEMORY_ID_ERRORS: Array<[string, string]> = [
+  ['memory_id_append_only', 'A save by memoryId can only append. Nothing was saved. Use mode "append", or save by conversationId to replace.'],
+  ['memory_not_found', 'No memory with that memoryId was found for this account (it may be deleted, or belong to someone else). Nothing was saved. Check the id with recall_memories.'],
+  ['memory_has_no_conversation_id', 'That memory has no conversation id, so it cannot be added to by id. Nothing was saved. Ask for it to be given one, or save a new memory.'],
+  ['memory_is_a_piece', 'That id is one piece of a split document; use the base document. Nothing was saved. Find the base memory with recall_memories and pass its id.'],
+  ['memory_id_conversation_id_mismatch', 'The conversationId you passed is not the conversation id of that memory. Nothing was saved. Drop conversationId (the memoryId alone is enough) or pass the right one.'],
+];
+
+function memoryIdErrorSentence(error) {
+  const text = String(error?.message || '');
+  const hit = MEMORY_ID_ERRORS.find(([code]) => text.includes(code));
+  if (!hit) return null;
+  if (hit[0] === 'memory_is_a_piece') {
+    // The server's detail names the base document's conversation id: `conversation_id "<base>"` (maybe JSON-escaped).
+    const base = /conversation_id \\?"([^"\\]+)\\?"/.exec(text)?.[1];
+    if (base) return `That id is one piece of a split document; use the base document, whose conversationId is "${base}". Nothing was saved. Save to it with conversationId "${base}", or pass the base memory's id.`;
+  }
+  return hit[1];
+}
+
+function memoryIdRefusal(text) {
+  return { content: [{ type: 'text', text: `❌ ${text}` }] };
+}
+
 export async function handleSaveConversation(args) {
   const toolName = 'save_conversation';
   const requestId = `${toolName}_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
@@ -543,7 +574,12 @@ export async function handleSaveConversation(args) {
     const intelligentContext = extractProjectContext(content);
 
     let title = args.title;
-    if (!title || title.startsWith('Conversation 202')) {
+    // A save by memoryId targets a document that already has a title: never invent one for it. A title the
+    // caller gave is sent; otherwise none is, and the server keeps the document's own.
+    const savingByMemoryId = typeof args.memoryId === 'string' && args.memoryId.trim() !== '';
+    if (savingByMemoryId && (typeof title !== 'string' || title.trim() === '' || title.startsWith('Conversation 202'))) {
+      title = undefined;
+    } else if (!title || title.startsWith('Conversation 202')) {
       title = generateIntelligentTitle(intelligentContext, content);
       structuredLog.debug('Generated intelligent title', {
         request_id: requestId,
@@ -561,6 +597,24 @@ export async function handleSaveConversation(args) {
     }
     const tags: string[] = Array.isArray(rawTags) ? rawTags : (rawTags ? [String(rawTags)] : ['complete-conversation']);
 
+    // Save by memory id: add to an existing document by its memory id (append only, one chunk).
+    // Checked here, before any request, so a refusal sends nothing.
+    const memoryId = typeof args.memoryId === 'string' && args.memoryId.trim() !== '' ? args.memoryId.trim() : null;
+    if (args.memoryId !== undefined && args.memoryId !== null && !memoryId) {
+      return memoryIdRefusal('memoryId must be a uuid like a7f04d80-1c2b-4e5f-8a9b-0c1d2e3f4a5b (from recall_memories or get_memory_details). Nothing was saved.');
+    }
+    if (memoryId) {
+      if (!MEMORY_ID_PATTERN.test(memoryId)) {
+        return memoryIdRefusal(`memoryId "${memoryId}" is not a uuid. Pass the memory id as shown by recall_memories or get_memory_details, like a7f04d80-1c2b-4e5f-8a9b-0c1d2e3f4a5b. Nothing was saved.`);
+      }
+      if (args.mode === 'replace') {
+        return memoryIdRefusal('A save by memoryId only appends; it never replaces. Drop mode "replace", or use mode "append" (the default). To replace a document, save by its conversationId. Nothing was saved.');
+      }
+      if (shouldChunk(content)) {
+        return memoryIdRefusal(`A save by memoryId cannot take more than 15,000 characters (this one is ${contentLength}): content that long is split into several rows, and an append cannot target one. Send only the new part since the last save (under 15,000 characters). Nothing was saved.`);
+      }
+    }
+
     let conversationId = args.conversationId;
     // Tell the server HOW the id was made. A title-derived slug is only a guess
     // at "the same document": "Complete Anime Tracking Database" and "Anime
@@ -570,7 +624,7 @@ export async function handleSaveConversation(args) {
     // surface. With source='title' the server re-keys the save when the
     // existing document's title differs; an explicit id is never re-keyed.
     let conversationIdSource: 'explicit' | 'title' = 'explicit';
-    if (!conversationId && title && !title.startsWith('Conversation 202')) {
+    if (!conversationId && !memoryId && title && !title.startsWith('Conversation 202')) {
       conversationId = title
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
@@ -658,6 +712,7 @@ export async function handleSaveConversation(args) {
       }
       metadata._mode = args.mode;
     }
+    if (memoryId) metadata._mode = 'append';
 
     metadata.intelligent = {
       ...intelligentContext,
@@ -775,7 +830,7 @@ export async function handleSaveConversation(args) {
         }]
       };
     } else {
-      const result = await saveSingleContent(content, title, tags, metadata);
+      const result = await saveSingleContent(content, title, tags, metadata, memoryId);
       const isAutoGenerated = !args.conversationId && conversationId;
       const action = result.wasUpdated ? 'updated' : 'created';
 
@@ -833,6 +888,7 @@ export async function handleSaveConversation(args) {
 
   } catch (error) {
     const errorMsg = safeErrorMessage(error);
+    const memoryIdSentence = args?.memoryId ? memoryIdErrorSentence(error) : null;
 
     structuredLog.error(`${toolName}: failed`, {
       tool_name: toolName,
@@ -841,6 +897,8 @@ export async function handleSaveConversation(args) {
       error_message: error.message,
       error_type: error.constructor.name
     });
+
+    if (memoryIdSentence) return memoryIdRefusal(memoryIdSentence);
 
     return {
       content: [{
