@@ -385,6 +385,8 @@ const TOOLS = [
     → save_conversation(conversationId="react-hooks-guide", mode="append")
     → Appends to existing memory at that ID (or creates if new)
 
+    To add to an existing document, pass its memoryId (from recall_memories or get_memory_details); this appends and never creates a copy.
+
     WHAT TO INCLUDE (COMPLETE CONVERSATION REQUIRED):
     - EVERY user message (verbatim, not paraphrased)
     - EVERY assistant response (complete, not summarized)
@@ -431,6 +433,10 @@ const TOOLS = [
         conversationId: {
           type: 'string',
           description: 'Optional unique identifier for living document pattern. If provided and memory exists with this conversationId, UPDATES that memory instead of creating new one. Use for maintaining single memory per conversation that updates over time.'
+        },
+        memoryId: {
+          type: 'string',
+          description: 'To add to an existing document, pass its memoryId (from recall_memories or get_memory_details); this appends and never creates a copy. Append only (mode "replace" is refused), under 15,000 characters per call.'
         },
         tags: {
           type: 'array',
