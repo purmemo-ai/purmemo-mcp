@@ -172,3 +172,13 @@ describe('save_conversation memoryId: no invented title', () => {
     assert.ok(saves()[0].title && saves()[0].title.length > 0);
   });
 });
+
+describe('save_conversation memoryId: a piece names its base document', () => {
+  it('the base conversation id from the server detail is passed on', async () => {
+    const err = apiErr(409, 'memory_is_a_piece');
+    err.message = 'API Error 409: {"error":"memory_is_a_piece","detail":"This memory is one piece of a split document. Append to the document under its own name, conversation_id \\"my-big-doc\\". Nothing was saved."}';
+    const text = await run({ conversationContent: SMALL, memoryId: MID }, err);
+    assert.match(text, /one piece of a split document; use the base document/);
+    assert.match(text, /my-big-doc/);
+  });
+});
