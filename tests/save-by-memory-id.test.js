@@ -147,3 +147,28 @@ describe('save_conversation without memoryId: unchanged', () => {
     assert.ok(saves().every((b) => !('memory_id' in b)));
   });
 });
+
+describe('save_conversation memoryId: no invented title', () => {
+  it('no title: no title field is sent (the document keeps its own)', async () => {
+    await run({ conversationContent: SMALL, memoryId: MID });
+    const [body] = saves();
+    assert.ok(!('title' in body), 'no generated title');
+  });
+
+  it('a blank or placeholder title counts as none', async () => {
+    for (const t of ['   ', 'Conversation 2026-12-02T10:00:00.000Z']) {
+      await run({ conversationContent: SMALL, memoryId: MID, title: t });
+      assert.ok(!('title' in saves()[0]), t);
+    }
+  });
+
+  it('a title the caller gave is still sent', async () => {
+    await run({ conversationContent: SMALL, memoryId: MID, title: 'My real title' });
+    assert.equal(saves()[0].title, 'My real title');
+  });
+
+  it('without memoryId a missing title is still generated (unchanged)', async () => {
+    await run({ conversationContent: SMALL, conversationId: 'doc-1' });
+    assert.ok(saves()[0].title && saves()[0].title.length > 0);
+  });
+});
