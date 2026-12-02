@@ -538,7 +538,13 @@ const MEMORY_ID_ERRORS: Array<[string, string]> = [
 function memoryIdErrorSentence(error) {
   const text = String(error?.message || '');
   const hit = MEMORY_ID_ERRORS.find(([code]) => text.includes(code));
-  return hit ? hit[1] : null;
+  if (!hit) return null;
+  if (hit[0] === 'memory_is_a_piece') {
+    // The server's detail names the base document's conversation id: `conversation_id "<base>"` (maybe JSON-escaped).
+    const base = /conversation_id \\?"([^"\\]+)\\?"/.exec(text)?.[1];
+    if (base) return `That id is one piece of a split document; use the base document, whose conversationId is "${base}". Nothing was saved. Save to it with conversationId "${base}", or pass the base memory's id.`;
+  }
+  return hit[1];
 }
 
 function memoryIdRefusal(text) {
