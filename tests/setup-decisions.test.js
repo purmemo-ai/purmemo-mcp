@@ -6,7 +6,7 @@
  * re-confirm whichever account the key belongs to — the exact bug shipped in
  * v15.6.0 and fixed in v15.6.1.
  *
- * Same class of failure as ADR-031 / Jode-Leigh cross-account saves
+ * Same class of failure as an earlier bug that saved to the wrong account
  * (2026-04-24). If this test fails, profile isolation has a hole.
  */
 

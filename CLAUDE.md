@@ -246,7 +246,7 @@ This is the Purmemo project - a memory and context management system that uses M
 ```
 app.purmemo.ai
 ├── /dashboard        → PRODUCTION (neural constellation frontend, all users)
-└── /staging/*        → STAGING (prototyping environment, superadmin chris@purmemo.ai only)
+└── /staging/*        → STAGING (prototyping environment, superadmin only)
     ├── /staging/clusters
     ├── /staging/constellation
     ├── /staging/graph
@@ -272,7 +272,7 @@ app.purmemo.ai
 
 ### Access Control
 - **/dashboard** (production) → Visible to all authenticated users
-- **/staging/** (staging) → Only visible to superadmin (chris@purmemo.ai) via `isSuperAdmin()` check
+- **/staging/** (staging) → Only visible to superadmin via `isSuperAdmin()` check
 
 ### Key Files with Route References
 If you modify navigation or routing, check these files:
