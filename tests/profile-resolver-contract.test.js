@@ -4,8 +4,8 @@
  * Hooks ship as standalone .js files in ~/.claude/hooks/ and cannot import
  * TokenStore. They duplicate the crypto and path-resolution logic. This test
  * locks the two read paths together — if either drifts, hooks silently auth
- * as nobody (the exact failure mode that caused Jode-Leigh's cross-account
- * saves before ADR-031, 2026-04-24).
+ * as nobody (the exact failure mode that caused saves to land in the
+ * wrong account before the device sign-in flow, 2026-04-24).
  *
  * Verifies:
  *   1. Both paths resolve the same active-token-file location.
